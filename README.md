@@ -4,6 +4,10 @@
 
 PumpkinShops is an MIT-licensed Rust/WASM plugin for PumpkinMC 26.4.1. Type `/shop` to browse the server catalog, sell items in your inventory or find player shops nearby. Admins can edit the catalog in-game with `/shop edit`.
 
+![The main shop and the first page of Blocks in Minecraft Java 26.4.1](docs/shop.png)
+
+[Item prices and click controls](docs/prices.png) · [Stack checkout and section editor](docs/checkout-editor.png) · [Sell multiple items](docs/sell.png)
+
 Server listings have unlimited stock and use the server economy. Player shops use the owner's actual chest or barrel and wallet. Owners can log out, earn money from sales and pay customers for items. They get a summary when they return.
 
 ## Install
@@ -37,7 +41,7 @@ Hover over a product to see the buy and sell prices per item. The available acti
 | Shift + left | Pick whole stacks to buy. Each item uses its own stack size. |
 | Shift + right | Review a sale of every plain copy of that item in your inventory. |
 
-At checkout, use the red and green panes to change the quantity by 1, 16 or 32. The outer buttons reset to one or select the maximum. Purchases respect your balance and available inventory space. The chest opens stack options and the sunflower switches between buying and selling. Hover over the middle item for the exact quantity and total, including orders larger than one stack.
+At checkout, use the red and green panes to change the quantity by 1, 16 or 32. The outer buttons reset to one or select the maximum. Purchases respect your balance and available inventory space. The chest opens stack options and the sunflower switches between buying and selling. The middle icon shows up to 64 items. Read the title or hover over that item for the full quantity and total.
 
 Click the green glass on the bottom row to confirm. A barrier there explains why an order is unavailable. The red glass cancels. Both successful server trades and cancellations take you back to the page you came from. Esc closes the menu.
 
