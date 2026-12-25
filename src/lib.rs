@@ -1,9 +1,11 @@
 mod book;
+mod catalog;
 mod commands;
 mod economy;
 mod events;
 mod inventory;
 mod market;
+mod menu;
 mod model;
 mod storage;
 mod update;
@@ -67,6 +69,7 @@ impl Config {
 
 struct State {
     book: Mutex<Book>,
+    catalog: Mutex<catalog::Catalog>,
     economy: Economy,
     config: Config,
     notices: Mutex<Notices>,
@@ -106,6 +109,7 @@ impl Plugin for PumpkinShops {
         let notices = Mutex::new(storage::load(market::NOTICES)?.unwrap_or_default());
         let shops = Shops(Arc::new(State {
             book: Mutex::new(book),
+            catalog: Mutex::new(catalog::load().await?),
             economy,
             config,
             notices,

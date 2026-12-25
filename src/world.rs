@@ -130,7 +130,18 @@ pub fn check_sign(world: &World, shop: &Shop) -> Result<()> {
     let Some(BlockEntityType::SignBlockEntity(block)) = world.get_block_entity(sign.block()) else {
         return Err(message.into());
     };
-    let offer = parse_sign(&block.get_front_text().messages).map_err(|_| message)?;
+    // SignChangeEvent contains literal strings. The saved block contains JSON components.
+    let lines: Vec<_> = block
+        .get_front_text()
+        .messages
+        .into_iter()
+        .map(|line| {
+            pumpkin_plugin_api::TextComponent::from_json(&line)
+                .map(|c| c.get_text())
+                .unwrap_or(line)
+        })
+        .collect();
+    let offer = parse_sign(&lines).map_err(|_| message)?;
     if offer.item != shop.item
         || offer.lot != shop.lot
         || offer.buy != shop.buy

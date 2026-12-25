@@ -75,6 +75,26 @@ impl Economy {
         wallet.commit([(from, debit), (to, credit)])
     }
 
+    pub async fn adjust(&self, id: &str, delta: i64) -> Result<(), String> {
+        let player = player_id(id)?;
+        if delta == 0 {
+            return Err("Payment must be nonzero.".into());
+        }
+        if self.is_pvault() {
+            return pvault::adjust(player, delta).await;
+        }
+        let mut wallet = self.wallet()?;
+        let updated = wallet
+            .balance(id)
+            .checked_add_signed(delta)
+            .ok_or(if delta < 0 {
+                "Insufficient funds."
+            } else {
+                "Balance limit reached."
+            })?;
+        wallet.commit([(id, updated)])
+    }
+
     pub fn set_balance(&self, id: &str, cents: u64) -> Result<(), String> {
         player_id(id)?;
         self.wallet()?.commit([(id, cents)])
@@ -220,7 +240,7 @@ mod pvault {
     struct Request {
         #[prost(message, tag = "1")]
         version: Option<Version>,
-        #[prost(oneof = "Query", tags = "16, 17, 21")]
+        #[prost(oneof = "Query", tags = "16, 17, 19, 20, 21")]
         body: Option<Query>,
     }
 
@@ -230,6 +250,10 @@ mod pvault {
         GetCurrency(()),
         #[prost(message, tag = "17")]
         GetBalance(GetBalance),
+        #[prost(message, tag = "19")]
+        Deposit(Adjustment),
+        #[prost(message, tag = "20")]
+        Withdraw(Adjustment),
         #[prost(message, tag = "21")]
         Transfer(Transfer),
     }
@@ -238,6 +262,16 @@ mod pvault {
     struct GetBalance {
         #[prost(message, tag = "1")]
         account: Option<AccountId>,
+    }
+
+    #[derive(Message)]
+    struct Adjustment {
+        #[prost(message, tag = "1")]
+        account: Option<AccountId>,
+        #[prost(int64, tag = "2")]
+        amount: i64,
+        #[prost(string, tag = "3")]
+        reason: String,
     }
 
     #[derive(Message)]
@@ -368,6 +402,26 @@ mod pvault {
         balance.check(player, 0)
     }
 
+    pub(super) async fn adjust(player: [u8; 16], delta: i64) -> Result<(), String> {
+        let adjustment = Adjustment {
+            account: Some(player_account(player)),
+            amount: delta
+                .checked_abs()
+                .ok_or("Payment exceeds the PVault limit.")?,
+            reason: "Server shop trade".into(),
+        };
+        let query = if delta > 0 {
+            Query::Deposit(adjustment)
+        } else {
+            Query::Withdraw(adjustment)
+        };
+        let Reply::Balance(balance) = request(query).await? else {
+            return Err(INVALID.into());
+        };
+        balance.check(player, delta)?;
+        Ok(())
+    }
+
     pub(super) async fn transfer(from: [u8; 16], to: [u8; 16], cents: u64) -> Result<(), String> {
         let amount = i64::try_from(cents).map_err(|_| "Payment exceeds the PVault limit.")?;
         let query = Transfer {
@@ -461,6 +515,26 @@ mod tests {
         ));
         assert_eq!(poll(economy.balance(BUYER)), Ready(Ok(0)));
         assert_eq!(poll(economy.balance(OWNER)), Ready(Ok(250)));
+    }
+
+    #[test]
+    fn server_trades_never_overdraw_and_revert_failed_credits() {
+        let economy = local(|balances| {
+            if balances.0.get(BUYER) == Some(&124) {
+                Err("save failed".into())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(poll(economy.adjust(BUYER, -125)), Ready(Ok(())));
+        assert!(matches!(poll(economy.adjust(BUYER, -1)), Ready(Err(_))));
+        assert_eq!(
+            poll(economy.adjust(BUYER, 124)),
+            Ready(Err("save failed".into()))
+        );
+        assert_eq!(poll(economy.balance(BUYER)), Ready(Ok(0)));
+        assert_eq!(poll(economy.adjust(BUYER, 125)), Ready(Ok(())));
+        assert_eq!(poll(economy.balance(BUYER)), Ready(Ok(125)));
     }
 
     #[test]

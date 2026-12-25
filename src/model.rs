@@ -84,7 +84,7 @@ fn optional_price(input: &str) -> Result<Option<u64>, String> {
     }
 }
 
-fn check_terms(lot: u8, buy: Option<u64>, sell: Option<u64>) -> Result<(), String> {
+pub fn check_terms(lot: u8, buy: Option<u64>, sell: Option<u64>) -> Result<(), String> {
     if !(1..=64).contains(&lot) {
         return Err(LOT_ERROR.into());
     }

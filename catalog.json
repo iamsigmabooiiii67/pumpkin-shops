@@ -1,0 +1,54 @@
+[
+  {
+    "name": "End",
+    "icon": "end_stone",
+    "items": [
+      {"item": "end_stone", "buy_cents": 50, "sell_cents": 10},
+      {"item": "end_stone_bricks", "buy_cents": 75},
+      {"item": "purpur_block", "buy_cents": 100},
+      {"item": "ender_pearl", "buy_cents": 500, "sell_cents": 150},
+      {"item": "chorus_fruit", "buy_cents": 200},
+      {"item": "end_rod", "buy_cents": 275},
+      {"item": "ender_chest", "buy_cents": 5000}
+    ]
+  },
+  {
+    "name": "Nether",
+    "icon": "netherrack",
+    "items": [
+      {"item": "netherrack", "buy_cents": 25, "sell_cents": 3},
+      {"item": "soul_sand", "buy_cents": 125},
+      {"item": "nether_wart", "buy_cents": 250},
+      {"item": "blaze_rod", "buy_cents": 1000, "sell_cents": 250},
+      {"item": "magma_cream", "buy_cents": 400},
+      {"item": "quartz", "buy_cents": 125},
+      {"item": "glowstone", "buy_cents": 175}
+    ]
+  },
+  {
+    "name": "Gear",
+    "icon": "totem_of_undying",
+    "items": [
+      {"item": "obsidian", "buy_cents": 350, "sell_cents": 100},
+      {"item": "shield", "buy_cents": 1200},
+      {"item": "iron_pickaxe", "buy_cents": 1500},
+      {"item": "totem_of_undying", "buy_cents": 9500},
+      {"item": "golden_apple", "buy_cents": 1600},
+      {"item": "experience_bottle", "buy_cents": 250},
+      {"item": "arrow", "buy_cents": 50}
+    ]
+  },
+  {
+    "name": "Food",
+    "icon": "cooked_beef",
+    "items": [
+      {"item": "bread", "buy_cents": 75, "sell_cents": 25},
+      {"item": "baked_potato", "buy_cents": 50},
+      {"item": "cooked_chicken", "buy_cents": 100},
+      {"item": "cooked_beef", "buy_cents": 150, "sell_cents": 50},
+      {"item": "golden_carrot", "buy_cents": 225},
+      {"item": "cooked_salmon", "buy_cents": 125},
+      {"item": "pumpkin_pie", "buy_cents": 100}
+    ]
+  }
+]

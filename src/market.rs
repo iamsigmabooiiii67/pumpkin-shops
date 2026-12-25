@@ -1,7 +1,7 @@
 use crate::book::{Reservation, lock};
 use crate::model::{self, Offer, Pos, Shop, Side, label, money};
 use crate::world::{check_sign, container, id};
-use crate::{CREATE, Shops, USE, inventory, storage};
+use crate::{CREATE, Shops, USE, catalog, inventory, storage};
 use pumpkin_plugin_api::common::{GameMode, NamedColor};
 use pumpkin_plugin_api::{Player, Result, Server, TextComponent, uuid};
 use serde::{Deserialize, Serialize};
@@ -33,7 +33,7 @@ fn terms(shop: &Shop) -> String {
     )
 }
 
-fn active(player: &Player) -> Result<()> {
+pub fn active(player: &Player) -> Result<()> {
     if !matches!(
         player.get_gamemode(),
         GameMode::Survival | GameMode::Adventure
@@ -48,6 +48,64 @@ fn active(player: &Player) -> Result<()> {
 }
 
 impl Shops {
+    pub async fn server_trade(
+        &self,
+        server: &Server,
+        player: &Player,
+        product: &catalog::Product,
+        side: Side,
+        quantity: u32,
+        revision: u64,
+    ) -> Result<()> {
+        active(player)?;
+        let customer = id(player);
+        let _guard = Reservation::customer(&self.0.book, &customer)?;
+        let cents = product.total(side, quantity)?;
+        let amount = i64::try_from(cents).map_err(|_| "Price overflow.")?;
+        let bag = player.get_inventory().as_inventory();
+        let (move_items, delta, action) = match side {
+            Side::Buy => {
+                if self.0.economy.balance(&customer).await? < cents {
+                    return Err("Insufficient funds. Check /shop balance.".into());
+                }
+                (
+                    inventory::delivery(&bag, &product.item, quantity).await?,
+                    -amount,
+                    "Bought",
+                )
+            }
+            Side::Sell => (
+                inventory::collect(&bag, &product.item, quantity).await?,
+                amount,
+                "Sold",
+            ),
+        };
+        if self.catalog().revision != revision {
+            return Err(catalog::STALE.into());
+        }
+        if server.get_player_by_uuid(player.get_id()).is_none() {
+            return Err("Trade cancelled: you disconnected.".into());
+        }
+        let payment = self.0.economy.adjust(&customer, delta);
+        settle(
+            player,
+            &move_items,
+            payment,
+            &format!("{customer}: {delta} cents for {quantity} {}", product.item),
+        )
+        .await?;
+        tell(
+            player,
+            &format!(
+                "{action} {quantity} x {} for {}.",
+                label(&product.item),
+                money(cents)
+            ),
+            NamedColor::Green,
+        );
+        Ok(())
+    }
+
     pub async fn create(
         &self,
         player: &Player,
@@ -120,7 +178,7 @@ impl Shops {
                 ("sell", shop.sell, NamedColor::Aqua),
             ] {
                 if let Some(price) = price {
-                    let button = TextComponent::text(&format!("  [/{side} {}]", money(price)))
+                    let button = TextComponent::text(&format!("  [{side} {}]", money(price)))
                         .color_named(color)
                         .bold(true)
                         .hover_show_text(TextComponent::text(&format!(
@@ -178,35 +236,17 @@ impl Shops {
             }
             .into());
         }
-        active(player)?;
         if !shop.chest.nearby(player) || server.get_player_by_uuid(player.get_id()).is_none() {
             return Err("Trade cancelled: you left the shop.".into());
         }
-        if let Err(e) = transfer.commit().await {
-            inv.sync();
-            tracing::warn!(
-                "Inventory transfer failed at {:?} for {customer}: {e}",
-                shop.chest
-            );
-            return Err(e);
-        }
-        if let Err(e) = economy.transfer(from, to, cents).await {
-            let restored = transfer.rollback().await;
-            inv.sync();
-            if let Err(rollback) = restored {
-                tracing::error!(
-                    "Check trade at {:?}: {from} to {to}, {cents} cents, {amount} {}: {e}; {rollback}",
-                    shop.chest,
-                    shop.item
-                );
-                return Err(
-                    "Trade interrupted. Contact an admin to check both inventories.".into(),
-                );
-            }
-            tracing::warn!("Payment failed at {:?} for {customer}: {e}", shop.chest);
-            return Err(format!("{e} Items restored."));
-        }
-        inv.sync();
+        let payment = economy.transfer(from, to, cents);
+        settle(
+            player,
+            &transfer,
+            payment,
+            &format!("{from} to {to}, {cents} cents at {:?}", shop.chest),
+        )
+        .await?;
         let count = inventory::count(&stock, &shop.item).await;
         let message = format!(
             "{action} {amount} x {} for {}. Stock: {count}.",
@@ -287,4 +327,31 @@ impl Shops {
             NamedColor::Gold,
         );
     }
+}
+
+async fn settle(
+    player: &Player,
+    transfer: &inventory::Transfer<'_>,
+    payment: impl Future<Output = Result<()>>,
+    details: &str,
+) -> Result<()> {
+    active(player)?;
+    let inv = player.get_inventory();
+    if let Err(e) = transfer.commit().await {
+        inv.sync();
+        tracing::warn!("Inventory transfer failed for {details}: {e}");
+        return Err(e);
+    }
+    if let Err(e) = payment.await {
+        let restored = transfer.rollback().await;
+        inv.sync();
+        if let Err(rollback) = restored {
+            tracing::error!("Check payment {details}: {e}; inventory rollback: {rollback}");
+            return Err("Trade interrupted. Contact an admin to check both inventories.".into());
+        }
+        tracing::warn!("Payment {details} failed: {e}");
+        return Err(format!("{e} Items restored."));
+    }
+    inv.sync();
+    Ok(())
 }

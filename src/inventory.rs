@@ -96,6 +96,32 @@ async fn plan<S: Slot>(
     amount: u32,
     limit: u8,
 ) -> Result<Vec<Change<S>>, String> {
+    let changes = take(source, amount).await?;
+    fill(changes, destination, amount, limit).await
+}
+
+pub async fn collect<'a>(
+    source: &'a Inventory,
+    item: &'a str,
+    amount: u32,
+) -> Result<Transfer<'a>, String> {
+    plain_item(item).await?;
+    let slots = source
+        .all_slots_by_id(item)
+        .into_iter()
+        .map(|index| InventorySlot {
+            inventory: source,
+            index,
+            item,
+        });
+    let changes = take(slots, amount).await?;
+    Ok(Transfer { changes })
+}
+
+async fn take<S: Slot>(
+    source: impl Iterator<Item = S>,
+    amount: u32,
+) -> Result<Vec<Change<S>>, String> {
     if amount == 0 {
         return Err("Trade at least one item.".into());
     }
@@ -120,6 +146,37 @@ async fn plan<S: Slot>(
         return Err("Not enough matching plain items for this trade.".into());
     }
 
+    Ok(changes)
+}
+
+pub async fn delivery<'a>(
+    destination: &'a Inventory,
+    item: &'a str,
+    amount: u32,
+) -> Result<Transfer<'a>, String> {
+    let limit = plain_item(item)
+        .await?
+        .get_max_count()
+        .await
+        .min(destination.get_max_stack_size());
+    if !(1..=u32::from(limit)).contains(&amount) {
+        return Err("Choose up to one stack.".into());
+    }
+    let slots = (0..destination.get_size()).map(|index| InventorySlot {
+        inventory: destination,
+        index,
+        item,
+    });
+    let changes = fill(Vec::new(), slots, amount, limit).await?;
+    Ok(Transfer { changes })
+}
+
+async fn fill<S: Slot>(
+    mut changes: Vec<Change<S>>,
+    destination: impl Iterator<Item = S>,
+    amount: u32,
+    limit: u8,
+) -> Result<Vec<Change<S>>, String> {
     let mut available = Vec::new();
     for slot in destination {
         if let Some(before) = slot.read().await
@@ -129,7 +186,7 @@ async fn plan<S: Slot>(
         }
     }
     available.sort_by_key(|&(_, before)| before == 0);
-    left = amount;
+    let mut left = amount;
     for (slot, before) in available {
         let add = left.min(u32::from(limit - before)) as u8;
         changes.push(Change {

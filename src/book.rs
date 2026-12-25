@@ -23,6 +23,8 @@ pub struct Book {
     selections: HashMap<String, Selection>,
     busy: HashSet<String>,
     viewers: HashMap<String, Pos>,
+    pub menus: HashMap<String, crate::menu::Session>,
+    pub prompts: HashMap<String, (crate::menu::Prompt, Instant)>,
 }
 
 pub fn lock(book: &Mutex<Book>) -> MutexGuard<'_, Book> {
@@ -79,6 +81,7 @@ impl Book {
 
     pub fn leave(&mut self, id: &str) {
         self.placed.remove(id);
+        self.prompts.remove(id);
         self.selections.remove(id);
         self.closed(id);
     }
@@ -96,6 +99,7 @@ impl Book {
     }
 
     pub fn closed(&mut self, id: &str) {
+        self.menus.remove(id);
         self.viewers.remove(id);
     }
 
@@ -205,10 +209,22 @@ impl Book {
 // Reserve both accounts, but release the mutex before calling the host.
 pub struct Reservation<'a> {
     book: &'a Mutex<Book>,
-    ids: [&'a str; 2],
+    id: &'a str,
+    owner: Option<&'a str>,
 }
 
 impl<'a> Reservation<'a> {
+    pub fn customer(book: &'a Mutex<Book>, id: &'a str) -> Result<Self, String> {
+        if !lock(book).busy.insert(id.into()) {
+            return Err("Another trade is in progress. Try again.".into());
+        }
+        Ok(Self {
+            book,
+            id,
+            owner: None,
+        })
+    }
+
     pub fn acquire(book: &'a Mutex<Book>, id: &'a str, owner: &'a str) -> Result<Self, String> {
         let mut state = lock(book);
         if state.busy(id) || state.busy(owner) {
@@ -221,7 +237,8 @@ impl<'a> Reservation<'a> {
         state.busy.insert(owner.into());
         Ok(Self {
             book,
-            ids: [id, owner],
+            id,
+            owner: Some(owner),
         })
     }
 }
@@ -229,8 +246,9 @@ impl<'a> Reservation<'a> {
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
         let mut state = lock(self.book);
-        for id in self.ids {
-            state.busy.remove(id);
+        state.busy.remove(self.id);
+        if let Some(owner) = self.owner {
+            state.busy.remove(owner);
         }
     }
 }

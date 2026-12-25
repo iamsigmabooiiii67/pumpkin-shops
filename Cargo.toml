@@ -1,11 +1,11 @@
 [package]
 name = "pumpkin-shops"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 authors = ["iamsigmabooiiii67"]
 license = "MIT"
 repository = "https://github.com/iamsigmabooiiii67/pumpkin-shops"
-description = "Player-run chest shops with offline sales, stock alerts and optional PVault support for Pumpkin 26.4.1"
+description = "Inventory shop menus and player-run chest shops with offline sales and optional PVault support for Pumpkin 26.4.1"
 
 [lib]
 crate-type = ["cdylib"]

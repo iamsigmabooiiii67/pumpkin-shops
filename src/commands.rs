@@ -11,7 +11,7 @@ use pumpkin_plugin_api::common::NamedColor;
 use pumpkin_plugin_api::permission::{Permission, PermissionDefault, PermissionLevel};
 use pumpkin_plugin_api::{Context, ItemStack, Result, Server, TextComponent, uuid};
 
-const HELP: &str = "PumpkinShops | Right-click a shop to check prices.\n/shop buy [lots]  /shop sell [lots]  /shop balance\nPlace a chest or barrel, hold the goods and look at it.\n/shop create <items> <buy> <sell>  (- disables a price)\n/shop info  /shop list  /shop remove";
+pub const HELP: &str = "PumpkinShops | /shop opens the marketplace.\nRight-click a player shop or use /shop info.\n/shop buy [lots]  /shop sell [lots]  /shop balance\nPlace a chest or barrel, hold the goods and look at it.\n/shop create <items> <buy> <sell>  (- disables a price)\n/shop list  /shop remove";
 
 pub async fn register(context: &Context, shops: &Shops) -> Result<()> {
     for (node, description, default) in [
@@ -23,7 +23,7 @@ pub async fn register(context: &Context, shops: &Shops) -> Result<()> {
         ),
         (
             ADMIN,
-            "Adopt containers, remove shops and set balances",
+            "Edit the catalog, adopt containers, remove shops and set balances",
             PermissionDefault::Op(PermissionLevel::Three),
         ),
         (
@@ -41,11 +41,12 @@ pub async fn register(context: &Context, shops: &Shops) -> Result<()> {
     }
     let mut root = Command::new(
         &["shop".into(), "pshop".into()],
-        "View or manage a chest shop",
+        "Browse and manage the marketplace",
     )
-    .execute(Handler(shops.clone(), "help"));
+    .execute(Handler(shops.clone(), "menu"));
     for verb in [
         "help",
+        "edit",
         "balance",
         "list",
         "info",
@@ -114,7 +115,7 @@ impl Shops {
         if !sender.is_console() && !sender.has_permission(USE.into()).await {
             return Err("You can't use shops.".into());
         }
-        if verb == "help" {
+        if verb == "help" || (verb == "menu" && sender.is_console()) {
             sender.send_message(TextComponent::text(HELP).color_named(NamedColor::Gold));
             return Ok(());
         }
@@ -153,6 +154,8 @@ impl Shops {
         let player = sender.as_player().ok_or("Use this command in-game.")?;
         let account = id(&player);
         match verb {
+            "menu" => return self.open_menu(&player).await,
+            "edit" => return self.open_editor(&player).await,
             "balance" => {
                 let balance = self.0.economy.balance(&account).await?;
                 let currency = if self.0.economy.is_pvault() {

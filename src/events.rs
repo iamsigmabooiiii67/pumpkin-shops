@@ -33,6 +33,7 @@ pub fn register(context: &Context, shops: &Shops) {
         PlayerOpenSignEvent,
         SignChangeEvent,
         PlayerJoinEvent,
+        PlayerChatEvent,
         PlayerLeaveEvent,
     );
 }
@@ -54,10 +55,15 @@ macro_rules! block_when {
     };
 }
 
-block_when!(InventoryClickEvent, |s, e| lock(&s.0.book)
-    .busy(&id(&e.player)));
-block_when!(InventoryDragEvent, |s, e| lock(&s.0.book)
-    .busy(&id(&e.player)));
+block_when!(InventoryClickEvent, |s, e| s.menu_click(&e).await);
+block_when!(PlayerChatEvent, |s, e| s
+    .menu_input(&e.player, &e.message)
+    .await);
+block_when!(InventoryDragEvent, |s, e| {
+    let account = id(&e.player);
+    let book = lock(&s.0.book);
+    book.busy(&account) || book.menus.contains_key(&account)
+});
 block_when!(PlayerDropItemEvent, |s, e| lock(&s.0.book)
     .busy(&id(&e.player)));
 block_when!(PlayerOpenSignEvent, |s, e| lock(&s.0.book)
@@ -246,7 +252,7 @@ block_when!(PlayerInteractEvent, |s, e| {
         } else {
             if right
                 && e.hand == Hand::Right
-                && let Err(err) = s.inspect(&e.player, &shop).await
+                && let Err(err) = s.open_chest(&e.player, &shop).await
             {
                 tell(&e.player, &err, NamedColor::Red);
             }
