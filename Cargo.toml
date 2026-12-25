@@ -1,0 +1,27 @@
+[package]
+name = "pumpkin-shops"
+version = "0.1.0"
+edition = "2024"
+authors = ["iamsigmabooiiii67"]
+license = "MIT"
+repository = "https://github.com/iamsigmabooiiii67/pumpkin-shops"
+description = "Player-run chest shops with offline sales, stock alerts and optional PVault support for Pumpkin 26.4.1"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+prost = "0.14"
+pumpkin-plugin-api = { git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "731287dd6026db5f6c08bdb7b02aa05897bc4307" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+semver = "1"
+tracing = "0.1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasip3 = "0.12"
+
+[profile.release]
+opt-level = "s"
+strip = "debuginfo"
