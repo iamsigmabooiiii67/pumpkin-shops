@@ -20,6 +20,26 @@ pub async fn count(chest: &Inventory, item: &str) -> u32 {
     chest.count_matching(stack).await
 }
 
+pub async fn room(bag: &Inventory, item: &str) -> Result<(u32, u32), String> {
+    let size = plain_item(item)
+        .await?
+        .get_max_count()
+        .await
+        .min(bag.get_max_stack_size());
+    let mut capacity = 0;
+    for index in 0..bag.get_size() {
+        let slot = InventorySlot {
+            inventory: bag,
+            item,
+            index,
+        };
+        if let Some(n) = slot.read().await {
+            capacity += u32::from(size.saturating_sub(n));
+        }
+    }
+    Ok((u32::from(size), capacity.min(2304)))
+}
+
 trait Slot: Copy {
     // Zero is empty. None is occupied by a different item or component patch.
     async fn read(self) -> Option<u8>;
@@ -118,6 +138,21 @@ pub async fn collect<'a>(
     Ok(Transfer { changes })
 }
 
+pub async fn collect_many<'a>(
+    source: &'a Inventory,
+    items: &[(&'a str, u32)],
+) -> Result<Transfer<'a>, String> {
+    let mut changes = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for &(item, count) in items {
+        if !seen.insert(item.trim_start_matches("minecraft:")) {
+            return Err("Duplicate item in selection.".into());
+        }
+        changes.extend(collect(source, item, count).await?.changes);
+    }
+    Ok(Transfer { changes })
+}
+
 async fn take<S: Slot>(
     source: impl Iterator<Item = S>,
     amount: u32,
@@ -159,8 +194,8 @@ pub async fn delivery<'a>(
         .get_max_count()
         .await
         .min(destination.get_max_stack_size());
-    if !(1..=u32::from(limit)).contains(&amount) {
-        return Err("Choose up to one stack.".into());
+    if !(1..=2304).contains(&amount) {
+        return Err("Invalid quantity.".into());
     }
     let slots = (0..destination.get_size()).map(|index| InventorySlot {
         inventory: destination,

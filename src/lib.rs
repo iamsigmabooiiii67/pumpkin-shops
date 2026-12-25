@@ -37,6 +37,7 @@ struct Config {
     starting_balance_cents: u64,
     shops_per_player: usize,
     low_stock_lots: u32,
+    balance_aliases: bool,
 }
 
 impl Default for Config {
@@ -46,6 +47,7 @@ impl Default for Config {
             starting_balance_cents: 10_000,
             shops_per_player: 16,
             low_stock_lots: 2,
+            balance_aliases: true,
         }
     }
 }

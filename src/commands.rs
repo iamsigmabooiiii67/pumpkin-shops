@@ -11,7 +11,7 @@ use pumpkin_plugin_api::common::NamedColor;
 use pumpkin_plugin_api::permission::{Permission, PermissionDefault, PermissionLevel};
 use pumpkin_plugin_api::{Context, ItemStack, Result, Server, TextComponent, uuid};
 
-pub const HELP: &str = "PumpkinShops | /shop opens the marketplace.\nRight-click a player shop or use /shop info.\n/shop buy [lots]  /shop sell [lots]  /shop balance\nPlace a chest or barrel, hold the goods and look at it.\n/shop create <items> <buy> <sell>  (- disables a price)\n/shop list  /shop remove";
+pub const HELP: &str = "PumpkinShops | /shop [section]  /shop search <item>\n/sellgui  /sellall [item]  /shop balance\nRight-click a player shop or use /shop info.\n/shop buy [lots]  /shop sell [lots]\nPlace a chest or barrel, hold the goods and look at it.\n/shop create <items> <buy> <sell>  (- disables a price)\n/shop list  /shop remove";
 
 pub async fn register(context: &Context, shops: &Shops) -> Result<()> {
     for (node, description, default) in [
@@ -47,6 +47,10 @@ pub async fn register(context: &Context, shops: &Shops) -> Result<()> {
     for verb in [
         "help",
         "edit",
+        "search",
+        "section",
+        "sellgui",
+        "sellall",
         "balance",
         "list",
         "info",
@@ -60,7 +64,10 @@ pub async fn register(context: &Context, shops: &Shops) -> Result<()> {
     ] {
         let handler = || Handler(shops.clone(), verb);
         let mut node = CommandNode::literal(verb).execute(handler());
-        if matches!(verb, "buy" | "sell" | "create" | "adopt" | "setbalance") {
+        if matches!(
+            verb,
+            "buy" | "sell" | "create" | "adopt" | "setbalance" | "search" | "section" | "sellall"
+        ) {
             node = node.then(
                 CommandNode::argument("args", &ArgumentType::String(StringType::Greedy))
                     .execute(handler()),
@@ -68,7 +75,32 @@ pub async fn register(context: &Context, shops: &Shops) -> Result<()> {
         }
         root = root.then(node);
     }
+    root = root.then(
+        CommandNode::argument("args", &ArgumentType::String(StringType::Greedy))
+            .execute(Handler(shops.clone(), "section")),
+    );
     context.register_command(root, USE.into()).await;
+    let sell = Command::new(&["sellgui".into()], "Choose items to sell")
+        .execute(Handler(shops.clone(), "sellgui"));
+    context.register_command(sell, USE.into()).await;
+    let sell_all = Command::new(&["sellall".into()], "Review everything you can sell")
+        .execute(Handler(shops.clone(), "sellall"))
+        .then(
+            CommandNode::argument("args", &ArgumentType::String(StringType::Greedy))
+                .execute(Handler(shops.clone(), "sellall")),
+        );
+    context.register_command(sell_all, USE.into()).await;
+    let editor = Command::new(&["editshop".into()], "Edit the server shop")
+        .execute(Handler(shops.clone(), "edit"));
+    context.register_command(editor, ADMIN.into()).await;
+    if !shops.0.economy.is_pvault() && shops.0.config.balance_aliases {
+        let balance = Command::new(
+            &["balance".into(), "bal".into(), "money".into()],
+            "View your shop balance",
+        )
+        .execute(Handler(shops.clone(), "balance"));
+        context.register_command(balance, USE.into()).await;
+    }
     let updater = Command::new(&["update".into()], "Update PumpkinShops from GitHub")
         .execute(Handler(shops.clone(), "update"));
     context.register_command(updater, UPDATE.into()).await;
@@ -156,6 +188,9 @@ impl Shops {
         match verb {
             "menu" => return self.open_menu(&player).await,
             "edit" => return self.open_editor(&player).await,
+            "section" => return self.open_section(&player, text).await,
+            "search" => return self.search_menu(&player, text.trim()).await,
+            "sellgui" | "sellall" => return self.sell_menu(&player, verb == "sellall", text).await,
             "balance" => {
                 let balance = self.0.economy.balance(&account).await?;
                 let currency = if self.0.economy.is_pvault() {

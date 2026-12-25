@@ -1,12 +1,15 @@
 mod admin;
+mod checkout;
+mod sell;
 
 use crate::book::lock;
-use crate::catalog::{Catalog, Product, STALE};
-use crate::market::{active, tell};
-use crate::model::{Shop, Side, label, money, quote};
-use crate::world::{check_sign, container, id, key};
-use crate::{ADMIN, Shops, USE, commands, inventory};
+use crate::catalog::{Catalog, Category, PAGE, Product, STALE, Theme};
+use crate::market::tell;
+use crate::model::{Shop, Side, label, money};
+use crate::world::{id, key};
+use crate::{ADMIN, Shops, USE, commands};
 use admin::{Editor, Picker};
+use checkout::{Listing, Order};
 use pumpkin_plugin_api::common::{
     ClickType,
     NamedColor::{self, *},
@@ -17,36 +20,15 @@ use pumpkin_plugin_api::host::sounds::{Sound, SoundCategory};
 use pumpkin_plugin_api::{
     ItemStack, Player, Result, Screen, Server, TextComponent, scheduler, uuid,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
-const PAGE: usize = 9;
-
-#[derive(Clone, Copy)]
-enum Listing {
-    Catalog(usize, usize),
-    Chest(u64),
-}
-
-#[derive(Clone, Copy)]
-struct Order {
-    listing: Listing,
-    side: Side,
-    quantity: u32,
-}
-
-impl Order {
-    fn new(listing: Listing, side: Side) -> Self {
-        Self {
-            listing,
-            side,
-            quantity: 1,
-        }
-    }
-
-    fn with(self, quantity: u32) -> Action {
-        Action::Choose(Self { quantity, ..self })
-    }
+#[derive(Clone)]
+enum View {
+    Group(usize, usize),
+    Results(String, usize),
+    Sell(Vec<(usize, usize)>),
+    Players(usize),
 }
 
 #[derive(Clone)]
@@ -54,28 +36,63 @@ enum Action {
     Home,
     Help,
     Search,
-    Results(String, usize),
-    QuickSell(usize),
-    Group(usize, usize),
-    Players(usize),
-    Inspect(Box<Shop>),
+    Browse(View),
+    Inspect(Box<Shop>, usize),
     Choose(Order),
+    Stacks(Order),
     Confirm(Order),
+    SellBatch(Vec<(usize, usize, u32)>),
     Admin(Editor),
     Close,
 }
 
 pub enum Prompt {
     Search,
-    Rename(u64, usize),
+    Edit(u64, admin::Field),
+}
+
+impl Theme {
+    fn pane(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Slate => "gray_stained_glass_pane",
+            Self::Forest => "green_stained_glass_pane",
+            Self::Ocean => "cyan_stained_glass_pane",
+            Self::Amber => "orange_stained_glass_pane",
+            Self::Cherry => "red_stained_glass_pane",
+            Self::Amethyst => "purple_stained_glass_pane",
+            Self::Clear => return None,
+        })
+    }
+
+    fn accent(self) -> NamedColor {
+        match self {
+            Self::Slate | Self::Clear => White,
+            Self::Forest => Green,
+            Self::Ocean => Aqua,
+            Self::Amber => Gold,
+            Self::Cherry => Red,
+            Self::Amethyst => LightPurple,
+        }
+    }
+
+    fn ink(self) -> NamedColor {
+        match self {
+            Self::Slate | Self::Clear => DarkGray,
+            Self::Forest => DarkGreen,
+            Self::Ocean => DarkAqua,
+            Self::Amber | Self::Cherry => DarkRed,
+            Self::Amethyst => DarkPurple,
+        }
+    }
 }
 
 struct Icon {
     item: String,
     count: u8,
+    selected: bool,
     title: String,
     color: NamedColor,
-    lore: Vec<String>,
+    lore: Vec<(String, NamedColor)>,
 }
 
 impl Icon {
@@ -83,16 +100,24 @@ impl Icon {
         Self {
             item: item.into(),
             count: 1,
+            selected: false,
             title: title.into(),
             color,
             lore: vec![],
         }
     }
 
-    fn line(mut self, text: impl Into<String>) -> Self {
-        self.lore.push(text.into());
+    fn colored(mut self, text: impl Into<String>, color: NamedColor) -> Self {
+        self.lore.push((text.into(), color));
         self
     }
+
+    fn line(self, text: impl Into<String>) -> Self {
+        let text = text.into();
+        let color = if text.starts_with('>') { Yellow } else { Gray };
+        self.colored(text, color)
+    }
+
     fn count(mut self, n: u32) -> Self {
         self.count = n.clamp(1, 64) as u8;
         self
@@ -100,20 +125,22 @@ impl Icon {
 
     async fn stack(self) -> ItemStack {
         let stack = ItemStack::new(&self.item, self.count);
+        if self.selected {
+            stack.set_enchantment_glint_override(Some(true)).await;
+        }
         let title = TextComponent::text(&self.title)
             .color_named(self.color)
             .italic(false)
             .bold(true);
         stack.set_custom_name(Some(title)).await;
-        let lore = self
-            .lore
-            .into_iter()
-            .map(|s| {
-                let color = if s.starts_with('>') { Yellow } else { Gray };
-                TextComponent::text(&s).color_named(color).italic(false)
-            })
-            .collect();
-        stack.set_lore(lore).await;
+        if !self.lore.is_empty() {
+            let lore = self
+                .lore
+                .into_iter()
+                .map(|(s, color)| TextComponent::text(&s).color_named(color).italic(false))
+                .collect();
+            stack.set_lore(lore).await;
+        }
         stack
     }
 }
@@ -122,99 +149,190 @@ pub struct Session {
     nonce: u64,
     revision: u64,
     screen: Screen,
-    buttons: HashMap<usize, Action>,
-    right_click: HashMap<usize, Action>,
+    buttons: HashMap<(usize, u8), Action>,
     picker: Option<Picker>,
     pending: bool,
 }
 
+impl Session {
+    fn action(&self, slot: usize, click: ClickType) -> Option<&Action> {
+        let action = self.buttons.get(&(slot, click as u8));
+        if action.is_none() && click == ClickType::Right {
+            return self.buttons.get(&(slot, ClickType::Left as u8));
+        }
+        action
+    }
+}
+
 struct Menu {
     title: String,
-    icons: Vec<(usize, Icon)>,
+    ink: NamedColor,
+    icons: BTreeMap<usize, Icon>,
     session: Session,
+}
+
+fn grid_slot(position: usize) -> usize {
+    let n = position % PAGE;
+    10 + 9 * (n / 7) + n % 7
 }
 
 impl Menu {
     fn new(title: &str, revision: u64) -> Self {
         Self {
             title: title.into(),
-            icons: Vec::new(),
+            ink: DarkGray,
+            icons: BTreeMap::new(),
             session: Session {
                 nonce: uuid::generate().low,
                 revision,
                 screen: Screen::Generic9x3,
                 buttons: HashMap::new(),
-                right_click: HashMap::new(),
                 picker: None,
                 pending: false,
             },
         }
     }
 
+    fn grid(title: &str, revision: u64, theme: Theme) -> Self {
+        let mut menu = Self::new(title, revision);
+        menu.session.screen = Screen::Generic9x5;
+        menu.ink = theme.ink();
+        if let Some(pane) = theme.pane() {
+            for slot in 0..45 {
+                if !(9..36).contains(&slot) || matches!(slot % 9, 0 | 8) {
+                    menu.put(slot, Icon::new(pane, " ", Gray));
+                }
+            }
+        }
+        menu
+    }
+
     fn put(&mut self, slot: usize, icon: Icon) {
-        self.icons.push((slot, icon));
+        self.icons.insert(slot, icon);
+    }
+
+    fn bind(&mut self, slot: usize, click: ClickType, action: Action) {
+        self.session.buttons.insert((slot, click as u8), action);
     }
 
     fn button(&mut self, slot: usize, icon: Icon, action: Action) {
         self.put(slot, icon);
-        self.session.buttons.insert(slot, action);
+        self.bind(slot, ClickType::Left, action);
     }
 
     fn back(&mut self, action: Action) {
         self.button(18, Icon::new("arrow", "Back", Yellow), action);
     }
 
-    fn listing(&mut self, slot: usize, group: usize, index: usize, product: &Product) {
-        let listing = Listing::Catalog(group, index);
-        let (side, hint) = match (product.buy, product.sell) {
-            (Some(_), Some(_)) => {
-                self.session
-                    .right_click
-                    .insert(slot, Action::Choose(Order::new(listing, Side::Sell)));
-                (Side::Buy, "> Left: buy  |  Right: sell")
-            }
-            (Some(_), None) => (Side::Buy, "> Choose how many to buy"),
-            _ => (Side::Sell, "> Choose how many to sell"),
-        };
+    fn navigation(&mut self) {
         self.button(
-            slot,
-            product_icon(product).line(hint),
-            Action::Choose(Order::new(listing, side)),
+            38,
+            Icon::new("hopper", "Sell inventory", Green).line("> Choose items to sell"),
+            Action::Browse(View::Sell(vec![])),
+        );
+        self.button(
+            40,
+            Icon::new("nether_star", "All sections", Aqua).line("> Back to the main shop"),
+            Action::Home,
+        );
+        self.button(
+            42,
+            Icon::new("compass", "Search", Aqua).line("> Find an item or section"),
+            Action::Search,
         );
     }
 
-    fn pagination(&mut self, page: usize, total: usize, dest: impl Fn(usize) -> Action) {
+    fn listing(&mut self, slot: usize, g: usize, i: usize, product: &Product, from: View) {
+        let listing = Listing::Catalog(g, i);
+        let order = |side| Order::new(listing, side, from.clone());
+        let mut icon = product_icon(product).line("").colored("Controls", Yellow);
+        if product.buy.is_some() {
+            icon = icon
+                .colored("Left-click: buy", White)
+                .line("Shift + left: buy stacks");
+            self.bind(slot, ClickType::Left, Action::Choose(order(Side::Buy)));
+            self.bind(slot, ClickType::ShiftLeft, Action::Stacks(order(Side::Buy)));
+        }
+        if product.sell.is_some() {
+            icon = icon
+                .colored("Right-click: sell", White)
+                .line("Shift + right: sell all");
+            self.bind(slot, ClickType::Right, Action::Choose(order(Side::Sell)));
+            if product.buy.is_none() {
+                self.bind(slot, ClickType::Left, Action::Choose(order(Side::Sell)));
+            }
+            self.bind(
+                slot,
+                ClickType::ShiftRight,
+                order(Side::Sell).with(u32::MAX),
+            );
+        }
+        self.put(slot, icon);
+    }
+
+    fn pagination(&mut self, page: usize, pages: usize, dest: impl Fn(usize) -> Action) {
         if page > 0 {
             self.button(
-                21,
-                Icon::new("spectral_arrow", "Previous page", Yellow),
+                36,
+                Icon::new("spectral_arrow", "Previous page", Yellow).line(format!("Page {page}")),
                 dest(page - 1),
             );
         }
-        if total > PAGE {
-            self.put(
-                22,
-                Icon::new(
-                    "paper",
-                    &format!("Page {} / {}", page + 1, total.div_ceil(PAGE)),
-                    White,
-                ),
+        if page + 1 < pages {
+            self.button(
+                44,
+                Icon::new("arrow", "Next page", Yellow).line(format!("Page {}", page + 2)),
+                dest(page + 1),
             );
-        }
-        if (page + 1) * PAGE < total {
-            self.button(23, Icon::new("arrow", "Next page", Yellow), dest(page + 1));
         }
     }
 }
 
-fn centered(len: usize) -> usize {
-    9 + (PAGE - len) / 2
+fn product_icon(product: &Product) -> Icon {
+    let base = label(&product.item);
+    let mut icon = if product.name.is_empty() {
+        Icon::new(&product.item, &base, White)
+    } else {
+        Icon::new(&product.item, &product.name, Aqua).line(base)
+    };
+    if !product.lore.is_empty() {
+        icon = icon.line(&product.lore);
+    }
+    let price = |p: Option<u64>| p.map(money).unwrap_or_else(|| "Disabled".into());
+    icon.line("")
+        .colored(
+            format!("Buy price:  {}", price(product.buy)),
+            if product.buy.is_some() { Green } else { Gray },
+        )
+        .colored(
+            format!("Sell price:  {}", price(product.sell)),
+            if product.sell.is_some() { Red } else { Gray },
+        )
 }
 
-fn product_icon(product: &Product) -> Icon {
-    Icon::new(&product.item, &label(&product.item), Aqua)
-        .line(product.description())
-        .line("Per item")
+fn section_icon(group: &Category) -> Icon {
+    let mut icon = Icon::new(&group.icon, &group.name, group.theme.accent());
+    if !group.description.is_empty() {
+        icon = icon.line(&group.description);
+    }
+    let pages = group.pages().len();
+    let noun = if pages == 1 { "page" } else { "pages" };
+    icon.line(format!("{} items  |  {pages} {noun}", group.items.len()))
+}
+
+fn short_title(name: &str, limit: usize) -> String {
+    if name.chars().count() <= limit {
+        return name.into();
+    }
+    format!("{}...", name.chars().take(limit - 3).collect::<String>())
+}
+
+fn page_title(name: &str, page: usize, pages: usize) -> String {
+    if pages <= 1 {
+        name.into()
+    } else {
+        format!("{}  |  {}/{pages}", short_title(name, 16), page + 1)
+    }
 }
 
 fn sound(player: &Player, effect: Sound) {
@@ -235,7 +353,9 @@ impl Shops {
         let account = id(player);
         let gui = Gui::new(
             menu.session.screen,
-            TextComponent::text(&menu.title).color_named(DarkGray),
+            TextComponent::text(&menu.title)
+                .color_named(menu.ink)
+                .bold(true),
         );
         gui.set_allow_grab_items(false).await;
         gui.set_allow_put_items(false).await;
@@ -254,149 +374,228 @@ impl Shops {
         Ok(())
     }
 
+    async fn wallet(&self, player: &Player) -> Result<Icon> {
+        let balance = self.0.economy.balance(&id(player)).await?;
+        Ok(
+            Icon::new("gold_ingot", &format!("Balance: {}", money(balance)), Gold)
+                .line("/shop balance"),
+        )
+    }
+
     pub async fn open_menu(&self, player: &Player) -> Result<()> {
-        let catalog = self.catalog();
-        let account = id(player);
-        let balance = self.0.economy.balance(&account).await?;
-        let mut menu = Menu::new(&format!("Shop  |  {}", money(balance)), catalog.revision);
-        let groups: Vec<_> = catalog
+        let c = self.catalog();
+        let mut menu = Menu::grid(&c.layout.title, c.revision, c.layout.theme);
+        let admin = player.has_permission(ADMIN.into()).await;
+        for (g, group) in c
             .groups
             .iter()
             .enumerate()
             .filter(|(_, g)| !g.hidden && !g.items.is_empty())
-            .collect();
-        let start = centered(groups.len() + 1);
-        let last = start + groups.len();
-        for (i, (index, group)) in groups.into_iter().enumerate() {
+        {
+            let slot = grid_slot(group.slot);
+            let mut icon = section_icon(group).line("").line("> Open section");
+            if admin {
+                icon = icon.colored("Right-click: edit section", LightPurple);
+                menu.bind(slot, ClickType::Right, Action::Admin(Editor::Group(g, 0)));
+            }
+            menu.button(slot, icon, Action::Browse(View::Group(g, 0)));
+        }
+        if c.products().next().is_none() {
             menu.button(
-                start + i,
-                Icon::new(&group.icon, &group.name, Gold)
-                    .line(format!("{} items", group.items.len()))
-                    .line("> Browse this category"),
-                Action::Group(index, 0),
+                22,
+                Icon::new("chest", "Player shops", Gold).line("> Browse nearby shops"),
+                Action::Browse(View::Players(0)),
             );
         }
         menu.button(
-            last,
-            Icon::new("chest", "Player shops", Aqua)
-                .line("Real chests and barrels")
-                .line("> Browse by distance"),
-            Action::Players(0),
-        );
-        menu.button(
-            18,
-            Icon::new("oak_sign", "Open your own shop", Yellow)
-                .line("Place a chest and hold the item.")
-                .line("> Show commands in chat"),
+            36,
+            Icon::new("oak_sign", "Shop help", Yellow).line("> How to open a player shop"),
             Action::Help,
         );
+        menu.navigation();
         menu.button(
-            20,
-            Icon::new("hopper", "Quick sell", Green)
-                .line("See what the server will buy.")
-                .line("> Review items in your inventory"),
-            Action::QuickSell(0),
+            39,
+            Icon::new("chest", "Player shops", Gold)
+                .line("Chests and barrels in this world")
+                .line("> Browse by distance"),
+            Action::Browse(View::Players(0)),
         );
-        menu.button(22, Icon::new("barrier", "Close", Red), Action::Close);
-        menu.button(
-            24,
-            Icon::new("compass", "Search", Aqua).line("> Enter an item or category in chat"),
-            Action::Search,
-        );
-        if player.has_permission(ADMIN.into()).await {
+        menu.button(40, Icon::new("barrier", "Close shop", Red), Action::Close);
+        menu.put(41, self.wallet(player).await?);
+        if admin {
             menu.button(
-                26,
+                44,
                 Icon::new("comparator", "Shop editor", LightPurple)
-                    .line("Manage categories and prices")
-                    .line("> Admin access"),
+                    .line("Admin only")
+                    .line("> Edit sections, slots and prices"),
                 Action::Admin(Editor::Root),
             );
         }
         self.show(player, menu).await
     }
 
-    async fn category(
-        &self,
-        player: &Player,
-        c: &Catalog,
-        group: usize,
-        page: usize,
-    ) -> Result<()> {
-        let section = c.groups.get(group).filter(|g| !g.hidden).ok_or(STALE)?;
-        let mut menu = Menu::new(&format!("Shop  |  {}", section.name), c.revision);
-        menu.back(Action::Home);
-        let items = section.items.chunks(PAGE).nth(page).ok_or(STALE)?;
-        for (i, p) in items.iter().enumerate() {
-            menu.listing(centered(items.len()) + i, group, page * PAGE + i, p);
-        }
-        menu.pagination(page, section.items.len(), |n| Action::Group(group, n));
-        self.show(player, menu).await
-    }
-
-    async fn results(&self, player: &Player, c: &Catalog, query: &str, page: usize) -> Result<()> {
-        let matches = c.search(query);
-        let mut menu = Menu::new(&format!("Search  |  {} found", matches.len()), c.revision);
-        menu.back(Action::Home);
-        menu.button(
-            26,
-            Icon::new("compass", "New search", Aqua).line(query),
-            Action::Search,
-        );
-        if let Some(items) = matches.chunks(PAGE).nth(page) {
-            for (n, &(g, i, p)) in items.iter().enumerate() {
-                menu.listing(centered(items.len()) + n, g, i, p);
-            }
-        } else {
-            menu.button(
-                13,
-                Icon::new("paper", "No matches", Gray)
-                    .line(query)
-                    .line("> Try another search"),
-                Action::Search,
-            );
-        }
-        menu.pagination(page, matches.len(), |n| Action::Results(query.into(), n));
-        self.show(player, menu).await
-    }
-
-    async fn quick_sell(&self, player: &Player, c: &Catalog, page: usize) -> Result<()> {
-        let mut counts = HashMap::<String, u32>::new();
-        let bag = player.get_inventory().as_inventory();
-        for stack in bag.get_all_items().into_iter().flatten() {
-            let item = stack.get_registry_key().await;
-            if stack.is_similar(ItemStack::new(&item, 1)).await {
-                *counts.entry(item).or_default() += u32::from(stack.get_count().await);
-            }
-        }
-        let offers: Vec<_> = c
-            .products()
-            .filter_map(|(g, i, p)| {
-                let quantity = *counts.get(p.item.trim_start_matches("minecraft:"))?;
-                let total = p.total(Side::Sell, quantity).ok()?;
-                Some((g, i, p, quantity, total))
+    pub async fn open_section(&self, player: &Player, name: &str) -> Result<()> {
+        let c = self.catalog();
+        let name = name.trim().replace('_', " ").to_lowercase();
+        let g = c
+            .groups
+            .iter()
+            .position(|g| {
+                !g.hidden
+                    && !g.items.is_empty()
+                    && g.name.trim().to_lowercase().replace('_', " ") == name
             })
-            .collect();
-        let mut menu = Menu::new("Quick sell  |  Your items", c.revision);
-        menu.back(Action::Home);
-        let page = page.min(offers.len().saturating_sub(1) / PAGE);
-        if let Some(items) = offers.chunks(PAGE).nth(page) {
-            for (n, &(g, i, p, quantity, total)) in items.iter().enumerate() {
-                let icon = Icon::new(&p.item, &format!("{quantity} x {}", label(&p.item)), Aqua)
-                    .count(quantity)
-                    .line(format!("Sell all for {}", money(total)))
-                    .line("> Review amount before selling");
-                let order = Order::new(Listing::Catalog(g, i), Side::Sell);
-                menu.button(centered(items.len()) + n, icon, order.with(quantity));
+            .ok_or("Unknown section. Open /shop to see available sections.")?;
+        self.browse(player, &c, View::Group(g, 0)).await
+    }
+
+    pub async fn search_menu(&self, player: &Player, query: &str) -> Result<()> {
+        if query.is_empty() {
+            self.prompt(player, Prompt::Search, "Type an item or section in chat");
+            return Ok(());
+        }
+        if query.chars().count() > 40 {
+            return Err("Search for up to 40 characters.".into());
+        }
+        self.browse(player, &self.catalog(), View::Results(query.into(), 0))
+            .await
+    }
+
+    async fn browse(&self, player: &Player, c: &Catalog, view: View) -> Result<()> {
+        let menu = match view {
+            View::Group(g, page) => {
+                let section = c
+                    .groups
+                    .get(g)
+                    .filter(|s| !s.hidden && !s.items.is_empty())
+                    .ok_or(STALE)?;
+                // Preserve editor positions while skipping blank pages for customers.
+                let pages = section.pages();
+                let number = pages.iter().position(|&p| p == page).unwrap_or(0);
+                let page = pages[number];
+                let title = page_title(&section.name, number, pages.len());
+                let mut menu = Menu::grid(&title, c.revision, section.theme);
+                menu.navigation();
+                for (i, p) in section
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| p.slot / PAGE == page)
+                {
+                    menu.listing(grid_slot(p.slot), g, i, p, View::Group(g, page));
+                }
+                menu.pagination(number, pages.len(), |n| {
+                    Action::Browse(View::Group(g, pages[n]))
+                });
+                menu.put(41, self.wallet(player).await?);
+                if player.has_permission(ADMIN.into()).await {
+                    menu.button(
+                        39,
+                        Icon::new("comparator", "Edit this page", LightPurple),
+                        Action::Admin(Editor::Group(g, page)),
+                    );
+                }
+                menu
             }
-        } else {
-            menu.put(
-                13,
-                Icon::new("paper", "Nothing to sell", Gray)
-                    .line("No plain items match a server sell price."),
+            View::Results(query, page) => {
+                let matches = c.search(&query);
+                let pages = matches.len().div_ceil(PAGE);
+                let mut menu = Menu::grid(
+                    &page_title(&format!("Search: {} found", matches.len()), page, pages),
+                    c.revision,
+                    c.layout.theme,
+                );
+                menu.navigation();
+                for (n, &(g, i, p)) in matches.iter().skip(page * PAGE).take(PAGE).enumerate() {
+                    menu.listing(grid_slot(n), g, i, p, View::Results(query.clone(), page));
+                }
+                if matches.is_empty() {
+                    menu.button(
+                        22,
+                        Icon::new("paper", "No matches", White)
+                            .line(&query)
+                            .line("> Try another search"),
+                        Action::Search,
+                    );
+                }
+                menu.pagination(page, pages, |n| {
+                    Action::Browse(View::Results(query.clone(), n))
+                });
+                menu
+            }
+            View::Sell(selected) => sell::menu(player, c, &selected).await?,
+            View::Players(page) => self.player_shops(player, c, page),
+        };
+        self.show(player, menu).await
+    }
+
+    fn player_shops(&self, player: &Player, c: &Catalog, page: usize) -> Menu {
+        let world = key(&player.get_world());
+        let (x, y, z) = player.get_position();
+        let mut shops: Vec<_> = lock(&self.0.book)
+            .all()
+            .filter(|s| s.chest.world == world)
+            .cloned()
+            .collect();
+        shops.sort_by_cached_key(|s| {
+            let p = &s.chest;
+            let d = (x - f64::from(p.x)).powi(2)
+                + (y - f64::from(p.y)).powi(2)
+                + (z - f64::from(p.z)).powi(2);
+            (d as u64, p.x, p.y, p.z)
+        });
+        let page = page.min(shops.len().saturating_sub(1) / PAGE);
+        let pages = shops.len().div_ceil(PAGE);
+        let mut menu = Menu::grid(
+            &page_title("Player shops", page, pages),
+            c.revision,
+            c.layout.theme,
+        );
+        menu.navigation();
+        menu.button(
+            39,
+            Icon::new("oak_sign", "Open your own shop", Yellow),
+            Action::Help,
+        );
+        for (i, s) in shops.iter().skip(page * PAGE).take(PAGE).enumerate() {
+            let p = Product {
+                item: s.item.clone(),
+                buy: s.buy,
+                sell: s.sell,
+                ..Product::default()
+            };
+            let slot = grid_slot(i);
+            let icon = product_icon(&p)
+                .count(u32::from(s.lot))
+                .colored(format!("Per lot of {}", s.lot), Gold)
+                .line(format!("{} at {}", s.owner_name, s.chest.coords()));
+            if s.chest.nearby(player) && s.owner != id(player) {
+                menu.button(
+                    slot,
+                    icon.line("> Trade here"),
+                    Action::Inspect(Box::new(s.clone()), page),
+                );
+            } else {
+                menu.put(
+                    slot,
+                    icon.line(if s.owner == id(player) {
+                        "Your shop"
+                    } else {
+                        "Visit this location to trade"
+                    }),
+                );
+            }
+        }
+        if shops.is_empty() {
+            menu.button(
+                22,
+                Icon::new("oak_sign", "No shops in this world", Yellow)
+                    .line("> Learn how to open one"),
+                Action::Help,
             );
         }
-        menu.pagination(page, offers.len(), Action::QuickSell);
-        self.show(player, menu).await
+        menu.pagination(page, pages, |n| Action::Browse(View::Players(n)));
+        menu
     }
 
     fn prompt(&self, player: &Player, prompt: Prompt, message: &str) {
@@ -424,295 +623,17 @@ impl Shops {
         let text = message.trim();
         let cancelled = text.eq_ignore_ascii_case("cancel") || text.is_empty();
         let result = match prompt {
-            Prompt::Rename(rev, g) => {
-                self.rename(player, rev, g, (!cancelled).then_some(text))
+            Prompt::Edit(rev, field) => {
+                self.edit_text(player, rev, field, (!cancelled).then_some(text))
                     .await
             }
             Prompt::Search if cancelled => self.open_menu(player).await,
-            Prompt::Search if text.chars().count() > 40 => {
-                Err("Search for up to 40 characters.".into())
-            }
-            Prompt::Search => self.results(player, &self.catalog(), text, 0).await,
+            Prompt::Search => self.search_menu(player, text).await,
         };
         if let Err(e) = result {
             tell(player, &e, Red);
         }
         true
-    }
-
-    async fn player_shops(&self, player: &Player, page: usize) -> Result<()> {
-        let world = key(&player.get_world());
-        let (x, y, z) = player.get_position();
-        let mut shops: Vec<_> = lock(&self.0.book)
-            .all()
-            .filter(|s| s.chest.world == world)
-            .cloned()
-            .collect();
-        shops.sort_by_cached_key(|s| {
-            let p = &s.chest;
-            let d = (x - f64::from(p.x)).powi(2)
-                + (y - f64::from(p.y)).powi(2)
-                + (z - f64::from(p.z)).powi(2);
-            (d as u64, p.x, p.y, p.z)
-        });
-        let page = page.min(shops.len().saturating_sub(1) / PAGE);
-        let mut menu = Menu::new("Player shops", self.catalog().revision);
-        menu.back(Action::Home);
-        if let Some(items) = shops.chunks(PAGE).nth(page) {
-            for (i, s) in items.iter().enumerate() {
-                let p = Product {
-                    item: s.item.clone(),
-                    buy: s.buy,
-                    sell: s.sell,
-                };
-                let icon = Icon::new(&p.item, &format!("{} x {}", s.lot, label(&p.item)), Aqua)
-                    .line(format!("{} at {}", s.owner_name, s.chest.coords()))
-                    .line(p.description());
-                let slot = centered(items.len()) + i;
-                if s.chest.nearby(player) && s.owner != id(player) {
-                    menu.button(
-                        slot,
-                        icon.line("> Trade here"),
-                        Action::Inspect(Box::new(s.clone())),
-                    );
-                } else {
-                    menu.put(
-                        slot,
-                        icon.line(if s.owner == id(player) {
-                            "Your shop"
-                        } else {
-                            "Visit this location to trade"
-                        }),
-                    );
-                }
-            }
-        } else {
-            menu.button(
-                13,
-                Icon::new("oak_sign", "No shops in this world", Yellow)
-                    .line("> Learn how to open one"),
-                Action::Help,
-            );
-        }
-        menu.pagination(page, shops.len(), Action::Players);
-        self.show(player, menu).await
-    }
-
-    pub async fn open_chest(&self, player: &Player, shop: &Shop) -> Result<()> {
-        if !player.has_permission(USE.into()).await {
-            return Err("You can't use shops.".into());
-        }
-        if shop.owner == id(player) {
-            return self.inspect(player, shop).await;
-        }
-        let token = uuid::generate().low;
-        lock(&self.0.book).select(id(player), shop, token)?;
-        let side = if shop.buy.is_some() {
-            Side::Buy
-        } else {
-            Side::Sell
-        };
-        self.checkout(
-            player,
-            &self.catalog(),
-            Order::new(Listing::Chest(token), side),
-        )
-        .await
-    }
-
-    async fn checkout(&self, player: &Player, catalog: &Catalog, order: Order) -> Result<()> {
-        let buying = order.side == Side::Buy;
-        let bag = player.get_inventory().as_inventory();
-        let (item, amount, total, available, description, prices, back) = match order.listing {
-            Listing::Catalog(group, index) => {
-                let p = product(catalog, group, index)?;
-                let max = if buying {
-                    u32::from(ItemStack::new(&p.item, 1).get_max_count().await)
-                } else {
-                    inventory::count(&bag, &p.item).await
-                };
-                (
-                    p.item.clone(),
-                    order.quantity,
-                    p.total(order.side, order.quantity)?,
-                    max,
-                    "Server shop | Per item".to_owned(),
-                    p.clone(),
-                    Action::Group(group, index / PAGE),
-                )
-            }
-            Listing::Chest(token) => {
-                let shop = lock(&self.0.book).selected(&id(player), Some(token))?;
-                if !shop.chest.nearby(player) {
-                    return Err("Move closer to the shop.".into());
-                }
-                let world = player.get_world();
-                check_sign(&world, &shop)?;
-                let stock = container(&world, &shop.chest, false)?;
-                let count = inventory::count(&stock, &shop.item).await;
-                let available = if buying {
-                    count
-                } else {
-                    inventory::count(&bag, &shop.item).await
-                };
-                let max = (available.min(1728) / u32::from(shop.lot)).min(64);
-                let (amount, total) = quote(&shop, order.side, order.quantity)?;
-                (
-                    shop.item.clone(),
-                    amount,
-                    total,
-                    max,
-                    format!(
-                        "{} | {count} in stock | {} per lot",
-                        shop.owner_name, shop.lot
-                    ),
-                    Product {
-                        item: shop.item,
-                        buy: shop.buy,
-                        sell: shop.sell,
-                    },
-                    Action::Players(0),
-                )
-            }
-        };
-        let side = if buying { "Buy" } else { "Sell" };
-        let unit = if matches!(order.listing, Listing::Chest(_)) {
-            "lots"
-        } else {
-            "items"
-        };
-        let balance = self.0.economy.balance(&id(player)).await?;
-        let unit_price = prices
-            .price(order.side)
-            .ok_or("Trading in this direction is disabled.")?;
-        let limit = if buying {
-            u64::from(available).min(balance / unit_price) as u32
-        } else {
-            available
-        };
-        let mut menu = Menu::new(
-            &format!("{side} {amount}  |  {}", money(total)),
-            catalog.revision,
-        );
-        let summary = format!("{amount} x {}", label(&item));
-        menu.put(
-            13,
-            Icon::new(&item, &summary, Gold)
-                .count(amount)
-                .line(description)
-                .line(prices.description())
-                .line(format!("Total: {}", money(total)))
-                .line(format!("Wallet: {}", money(balance))),
-        );
-        let n = order.quantity;
-        for (slot, step) in [(10, 10), (11, 1), (15, 1), (16, 10)] {
-            let plus = slot > 13;
-            let next = if plus {
-                n.saturating_add(step).min(limit)
-            } else {
-                n.saturating_sub(step).max(1)
-            };
-            let (pane, color, sign) = if plus {
-                ("lime_stained_glass_pane", Green, "+")
-            } else {
-                ("red_stained_glass_pane", Red, "-")
-            };
-            if next == n || (plus && next < n) {
-                menu.put(
-                    slot,
-                    Icon::new(
-                        "gray_stained_glass_pane",
-                        if plus {
-                            "Maximum reached"
-                        } else {
-                            "Minimum reached"
-                        },
-                        Gray,
-                    )
-                    .count(step),
-                );
-            } else {
-                let icon = Icon::new(pane, &format!("{sign}{step}"), color)
-                    .count(step)
-                    .line(format!(
-                        "{next} {unit}  |  {}",
-                        money(unit_price * u64::from(next))
-                    ));
-                menu.button(slot, icon, order.with(next));
-            }
-        }
-        menu.button(
-            9,
-            Icon::new("red_stained_glass_pane", "Reset to 1", Red),
-            order.with(1),
-        );
-        if limit > 0 {
-            let name = if buying { "Maximum" } else { "Sell all" };
-            menu.button(
-                17,
-                Icon::new(
-                    "lime_stained_glass_pane",
-                    &format!("{name}: {limit} {unit}"),
-                    Green,
-                )
-                .count(limit)
-                .line(format!("Total: {}", money(unit_price * u64::from(limit)))),
-                order.with(limit),
-            );
-        }
-        menu.button(
-            21,
-            Icon::new("red_stained_glass", "Cancel", Red).line("Return without trading"),
-            back,
-        );
-        if prices.buy.is_some() && prices.sell.is_some() {
-            let other = if buying { Side::Sell } else { Side::Buy };
-            menu.button(
-                22,
-                Icon::new(
-                    "gold_ingot",
-                    if buying {
-                        "Switch to selling"
-                    } else {
-                        "Switch to buying"
-                    },
-                    Yellow,
-                ),
-                Action::Choose(Order::new(order.listing, other)),
-            );
-        }
-        if n > limit {
-            let problem = if !buying {
-                "Not enough matching items"
-            } else if n > available {
-                "Not enough stock"
-            } else {
-                "Insufficient funds"
-            };
-            menu.put(
-                23,
-                Icon::new("barrier", problem, Red)
-                    .line(summary)
-                    .line(format!("Wallet: {}", money(balance))),
-            );
-            return self.show(player, menu).await;
-        }
-        menu.button(
-            23,
-            Icon::new(
-                "lime_stained_glass",
-                &format!("Confirm {side}  |  {}", money(total)),
-                Green,
-            )
-            .line(summary)
-            .line(if buying {
-                format!("You pay {}", money(total))
-            } else {
-                format!("You receive {}", money(total))
-            }),
-            Action::Confirm(order),
-        );
-        self.show(player, menu).await
     }
 
     async fn act(
@@ -731,22 +652,22 @@ impl Shops {
         }
         match action {
             Action::Home => self.open_menu(player).await,
-            Action::Search => {
-                self.prompt(player, Prompt::Search, "Type an item or category in chat");
-                Ok(())
-            }
-            Action::Results(query, n) => self.results(player, &catalog, &query, n).await,
-            Action::QuickSell(n) => self.quick_sell(player, &catalog, n).await,
+            Action::Search => self.search_menu(player, "").await,
+            Action::Browse(view) => self.browse(player, &catalog, view).await,
             Action::Help => {
                 tell(player, commands::HELP, Gold);
                 Ok(())
             }
-            Action::Group(i, n) => self.category(player, &catalog, i, n).await,
-            Action::Players(n) => self.player_shops(player, n).await,
-            Action::Inspect(shop) => self.open_chest(player, &shop).await,
+            Action::Inspect(shop, page) => self.chest_order(player, &shop, page).await,
             Action::Choose(order) => self.checkout(player, &catalog, order).await,
+            Action::Stacks(order) => self.stacks(player, &catalog, order).await,
+            Action::SellBatch(selection) => {
+                self.sell_batch(server, player, &catalog, &selection)
+                    .await?;
+                sound(player, Sound::EntityExperienceOrbPickup);
+                Ok(())
+            }
             Action::Confirm(order) => {
-                active(player)?;
                 match order.listing {
                     Listing::Catalog(g, i) => {
                         self.server_trade(
@@ -765,6 +686,11 @@ impl Shops {
                     }
                 }
                 sound(player, Sound::EntityExperienceOrbPickup);
+                if matches!(order.listing, Listing::Catalog(..))
+                    && self.catalog().revision == revision
+                {
+                    self.browse(player, &catalog, order.from).await?;
+                }
                 Ok(())
             }
             Action::Admin(edit) => self.edit(player, &catalog, edit).await,
@@ -786,19 +712,20 @@ impl Shops {
                 || e.window_type != Some(session.screen)
                 || e.raw_slot < 0
                 || e.clicked_item.is_none()
-                || !matches!(e.click_type, ClickType::Left | ClickType::Right)
             {
                 return true;
             }
             let slot = e.raw_slot as usize;
-            let picker = session.picker.filter(|_| (27..63).contains(&slot));
-            let action = match e.click_type {
-                ClickType::Right if session.right_click.contains_key(&slot) => {
-                    session.right_click.get(&slot)
-                }
-                _ => session.buttons.get(&slot),
-            };
-            (session.nonce, session.revision, action.cloned(), picker)
+            let picker = session.picker.filter(|_| {
+                (27..63).contains(&slot)
+                    && matches!(e.click_type, ClickType::Left | ClickType::Right)
+            });
+            (
+                session.nonce,
+                session.revision,
+                session.action(slot, e.click_type).cloned(),
+                picker,
+            )
         };
         let action = match (action, picker, e.clicked_item.as_ref()) {
             (Some(action), _, _) => action,
@@ -824,7 +751,7 @@ impl Shops {
         }
         let shops = self.clone();
         let uuid = e.player.get_id();
-        // Leave the blocking click handler before closing its screen. Closing fires another event.
+        // Closing the inventory fires another event. Leave the blocking handler first.
         scheduler::schedule_delayed_task(1, move |server| async move {
             let Some(player) = server.get_player_by_uuid(uuid) else {
                 return;

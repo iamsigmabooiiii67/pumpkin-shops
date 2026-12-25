@@ -48,6 +48,42 @@ pub fn active(player: &Player) -> Result<()> {
 }
 
 impl Shops {
+    pub async fn sell_batch(
+        &self,
+        server: &Server,
+        player: &Player,
+        catalog: &catalog::Catalog,
+        selection: &[(usize, usize, u32)],
+    ) -> Result<()> {
+        active(player)?;
+        let customer = id(player);
+        let _guard = Reservation::customer(&self.0.book, &customer)?;
+        let (items, cents) = catalog.sale(selection)?;
+        let count: u32 = items.iter().map(|(_, n)| n).sum();
+        let bag = player.get_inventory().as_inventory();
+        let transfer = inventory::collect_many(&bag, &items).await?;
+        if self.catalog().revision != catalog.revision {
+            return Err(catalog::STALE.into());
+        }
+        if server.get_player_by_uuid(player.get_id()).is_none() {
+            return Err("Trade cancelled: you disconnected.".into());
+        }
+        let delta = i64::try_from(cents).map_err(|_| "Price overflow.")?;
+        settle(
+            player,
+            &transfer,
+            self.0.economy.adjust(&customer, delta),
+            &format!("{customer}: {cents} cents for {items:?}"),
+        )
+        .await?;
+        tell(
+            player,
+            &format!("Sold {count} items for {}.", money(cents)),
+            NamedColor::Green,
+        );
+        Ok(())
+    }
+
     pub async fn server_trade(
         &self,
         server: &Server,
